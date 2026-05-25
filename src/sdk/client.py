@@ -2,15 +2,27 @@
 
 import json
 import os
+import time
 from typing import Any, Dict, List, Optional
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+
+# 502/503: the gateway burped, give it another shot
+_TRANSIENT_CODES = {502, 503}
 
 
 class OrchestratorClient:
-    def __init__(self, base_url: str = None, api_key: str = None):
+    def __init__(
+        self,
+        base_url: str = None,
+        api_key: str = None,
+        max_retries: int = 3,
+        retry_backoff: float = 1.0,
+    ):
         self.base_url = base_url or os.getenv("AO_API_URL", "https://api.agent-orchestrator.io")
         self.api_key = api_key or os.getenv("AO_API_KEY", "")
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
         self._session = None
 
     def _request(self, method: str, path: str, data: Dict = None) -> Dict:
@@ -22,11 +34,28 @@ class OrchestratorClient:
         body = json.dumps(data).encode() if data else None
         req = Request(url, data=body, headers=headers, method=method)
 
-        try:
-            with urlopen(req) as resp:
-                return json.loads(resp.read().decode())
-        except HTTPError as e:
-            return {"error": e.code, "message": e.reason}
+        # Only GET (idempotent) gets the retry treatment
+        should_retry = method == "GET" and self.max_retries > 0
+
+        for attempt in range(self.max_retries + 1 if should_retry else 1):
+            try:
+                with urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode())
+            except HTTPError as e:
+                if should_retry and attempt < self.max_retries and e.code in _TRANSIENT_CODES:
+                    wait = self.retry_backoff * (2 ** attempt)
+                    time.sleep(wait)
+                    continue
+                return {"error": e.code, "message": e.reason}
+            except URLError as e:
+                if should_retry and attempt < self.max_retries:
+                    wait = self.retry_backoff * (2 ** attempt)
+                    time.sleep(wait)
+                    continue
+                return {"error": -1, "message": str(e.reason)}
+
+        # Defensive: shouldn't reach here
+        return {"error": -1, "message": "unexpected retry exit"}
 
     def register_agent(self, name: str, agent_type: str, config: Dict = None) -> Dict:
         return self._request("POST", "/agents", {
